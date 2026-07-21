@@ -38,6 +38,7 @@ tokio = { workspace = true, features = [
   "io-std",
   "macros",
   "rt",
+  "rt-multi-thread",
   "sync",
   "time",
 ] }
@@ -49,6 +50,10 @@ zenoh-ext = { workspace = true, default-features = false, features = [
 
 [dev-dependencies]
 zenoh-config = { workspace = true }
+
+[[example]]
+name = "z_advanced_deadlock"
+path = "examples/z_advanced_deadlock.rs"
 
 [[example]]
 name = "z_advanced_pub"
