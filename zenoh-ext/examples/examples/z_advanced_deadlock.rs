@@ -12,22 +12,26 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 
-//! End-to-end reproduction of the AdvancedSubscriber deadlock using ONLY the public
-//! zenoh / zenoh-ext API — no internal modifications.
+//! End-to-end reproduction of the AdvancedSubscriber periodic-query deadlock, using ONLY
+//! the public zenoh / zenoh-ext API.
 //!
-//! Ingredients (all from the trace of the real hang):
-//!   * ONE session -> publisher and subscriber match in-process => synchronous
+//! Cycle (zenoh-ext 1.9.0):
+//!   * ONE session => publisher/subscriber match in-process => synchronous
 //!     `resolve_put::call_local` delivery on the publishing thread.
-//!   * an AdvancedSubscriber with PERIODIC-QUERY recovery => arms `zenoh_util::Timer`
-//!     + `PeriodicQuery` (both take the subscriber's `statesref` lock).
-//!   * AdvancedPublishers with sample-miss detection => samples carry SourceInfo, so the
-//!     subscriber takes the sequenced path that calls `spawn_periodic_queries!` (->
-//!     `Timer::add`, a blocking send on a size-1 channel) while holding `statesref`.
-//!   * many sources hammering fast + a sub-ms query period => the size-1 timer channel is
-//!     under constant pressure, so the lock<->channel inversion trips.
+//!   * AdvancedSubscriber with periodic-query recovery => `statesref` mutex + a
+//!     `zenoh_util::Timer` whose event channel has capacity 1.
+//!   * A NEW source's sample -> `sub_callback` locks `statesref` -> `spawn_periodic_queries!`
+//!     -> `Timer::add` (BLOCKING send on the size-1 channel), still holding `statesref`.
+//!   * The timer task's `PeriodicQuery::run` needs `statesref` to drain that channel.
+//!   => holder waits for a channel slot; drainer waits for `statesref`. Deadlock.
 //!
-//! Expected on 1.9.0: progress stalls and the process wedges (watchdog reports it and
-//! prints the PID so you can `gdb -p <pid> -batch -ex 'thread apply all bt'`).
+//! KEY to reproducing: `Timer::add` only fires for NEW sources, so we need a *continuous
+//! stream of new sources* (churn), not a fixed set. A non-blocking callback handler is used
+//! so the ONLY blocking-under-`statesref` operation is `Timer::add` (no delivery-channel
+//! backpressure to confound the result).
+//!
+//! Expected: 1.9.0 wedges (watchdog aborts); `main` keeps running (Timer replaced by a
+//! tokio::time::interval task).
 
 use std::{
     sync::{
@@ -43,15 +47,14 @@ use zenoh_ext::{
     MissDetectionConfig, RecoveryConfig,
 };
 
-const N_SOURCES: usize = 32;
-const QUERY_PERIOD: Duration = Duration::from_micros(500);
+const CHURN_LANES: usize = 16;
+const QUERY_PERIOD: Duration = Duration::from_micros(100);
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::main(flavor = "multi_thread", worker_threads = 16)]
 async fn main() {
     zenoh::init_log_from_env_or("error");
 
     let mut config = Config::default();
-    // Single standalone peer: keep everything in-process so delivery is local (call_local).
     config
         .insert_json5("scouting/multicast/enabled", "false")
         .unwrap();
@@ -64,48 +67,51 @@ async fn main() {
     let delivered = Arc::new(AtomicU64::new(0));
     let published = Arc::new(AtomicU64::new(0));
 
-    // AdvancedSubscriber with periodic-query recovery on the SAME session.
-    let subscriber = session
-        .declare_subscriber("test/**")
-        .history(HistoryConfig::default())
-        .recovery(RecoveryConfig::default().periodic_queries(QUERY_PERIOD))
-        .await
-        .unwrap();
-
-    // Drain deliveries.
-    {
+    // AdvancedSubscriber with periodic-query recovery. NON-BLOCKING callback delivery, so a
+    // full delivery channel can never be the blocker — only `Timer::add` can be.
+    let _subscriber = {
         let delivered = delivered.clone();
-        tokio::spawn(async move {
-            while let Ok(_s) = subscriber.recv_async().await {
+        session
+            .declare_subscriber("test/**")
+            .callback(move |_s| {
                 delivered.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-    }
+            })
+            .history(HistoryConfig::default())
+            .recovery(RecoveryConfig::default().periodic_queries(QUERY_PERIOD))
+            .await
+            .unwrap()
+    };
 
-    // Steady sources hammering the shared session.
-    for i in 0..N_SOURCES {
+    // SOURCE CHURN: each lane continuously creates a brand-NEW source (new key + new
+    // publisher entity), publishes a few samples, drops it, repeats. Every new source drives
+    // one `spawn_periodic_queries!` -> `Timer::add`, keeping the size-1 timer channel under
+    // constant pressure while `PeriodicQuery::run` contends for `statesref`.
+    for lane in 0..CHURN_LANES {
         let session = session.clone();
         let published = published.clone();
         tokio::spawn(async move {
-            let publisher = session
-                .declare_publisher(format!("test/src{i}"))
-                .cache(CacheConfig::default().max_samples(10))
-                .sample_miss_detection(MissDetectionConfig::default())
-                .publisher_detection()
-                .await
-                .unwrap();
-            let mut seq = 0u64;
+            let mut n = 0u64;
             loop {
-                if publisher.put(format!("{i}-{seq}")).await.is_err() {
-                    break;
+                let publisher = session
+                    .declare_publisher(format!("test/l{lane}_{n}"))
+                    .cache(CacheConfig::default().max_samples(1))
+                    .sample_miss_detection(MissDetectionConfig::default())
+                    .publisher_detection()
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    if publisher.put("x").await.is_err() {
+                        return;
+                    }
+                    published.fetch_add(1, Ordering::Relaxed);
                 }
-                seq += 1;
-                published.fetch_add(1, Ordering::Relaxed);
+                drop(publisher);
+                n += 1;
             }
         });
     }
 
-    // Watchdog: total forward progress must keep increasing. If it flatlines, we deadlocked.
+    // Watchdog: forward progress must keep increasing; a flatline == deadlock.
     let mut last = 0u64;
     let mut stalls = 0u32;
     loop {
@@ -119,11 +125,8 @@ async fn main() {
             if stalls >= 4 {
                 let pid = std::process::id();
                 eprintln!("\n*** SUSPECTED DEADLOCK: no progress for 4s (published={p} delivered={d}) ***");
-                eprintln!("PID {pid} held open for inspection:");
-                eprintln!("    gdb -p {pid} -batch -ex 'thread apply all bt'");
-                eprintln!("(expected: threads in Timer::add + PeriodicQuery::run on statesref)");
-                // Abort so a `gdb --args ... -ex run` session stops here with every
-                // deadlocked thread still frozen and inspectable.
+                eprintln!("PID {pid}. Expected on 1.9.0: a thread holding statesref parked in");
+                eprintln!("Timer::add, and the timer task in PeriodicQuery::run on statesref.");
                 std::process::abort();
             }
         } else {
