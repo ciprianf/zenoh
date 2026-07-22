@@ -25,6 +25,12 @@
 //!   * The timer task's `PeriodicQuery::run` needs `statesref` to drain that channel.
 //!   => holder waits for a channel slot; drainer waits for `statesref`. Deadlock.
 //!
+//! The real trigger is a sample carrying `SourceInfo` (a `source_id`) — that's what makes
+//! the subscriber take the sequenced path (`s.source_info()` at advanced_subscriber.rs:774).
+//! It is NOT specific to AdvancedPublisher: FlexComm's stats publishers are *regular*
+//! publishers that attach `SourceInfo` per put (getZenohPutOptions(pub, .., source_sn++)).
+//! This demo does the same — plain `declare_publisher` + `.source_info(...)`.
+//!
 //! KEY to reproducing: `Timer::add` only fires for NEW sources, so we need a *continuous
 //! stream of new sources* (churn), not a fixed set. A non-blocking callback handler is used
 //! so the ONLY blocking-under-`statesref` operation is `Timer::add` (no delivery-channel
@@ -41,11 +47,8 @@ use std::{
     time::Duration,
 };
 
-use zenoh::config::Config;
-use zenoh_ext::{
-    AdvancedPublisherBuilderExt, AdvancedSubscriberBuilderExt, CacheConfig, HistoryConfig,
-    MissDetectionConfig, RecoveryConfig,
-};
+use zenoh::{config::Config, sample::SourceInfo};
+use zenoh_ext::{AdvancedSubscriberBuilderExt, HistoryConfig, RecoveryConfig};
 
 const CHURN_LANES: usize = 16;
 const QUERY_PERIOD: Duration = Duration::from_micros(100);
@@ -92,15 +95,21 @@ async fn main() {
         tokio::spawn(async move {
             let mut n = 0u64;
             loop {
+                // REGULAR publisher (like FlexComm's stats publishers) — no cache/advanced.
                 let publisher = session
                     .declare_publisher(format!("test/l{lane}_{n}"))
-                    .cache(CacheConfig::default().max_samples(1))
-                    .sample_miss_detection(MissDetectionConfig::default())
-                    .publisher_detection()
                     .await
                     .unwrap();
-                for _ in 0..2 {
-                    if publisher.put("x").await.is_err() {
+                // A fresh publisher => a fresh EntityGlobalId => a NEW source at the subscriber.
+                let source_id = publisher.id();
+                for sn in 0..2u32 {
+                    // Attach SourceInfo per put, exactly like getZenohPutOptions(pub, .., sn++).
+                    if publisher
+                        .put("x")
+                        .source_info(SourceInfo::new(source_id, sn))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     published.fetch_add(1, Ordering::Relaxed);

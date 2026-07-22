@@ -42,7 +42,7 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
-zenoh = { workspace = true, default-features = false }
+zenoh = { workspace = true, default-features = false, features = ["unstable"] }
 zenoh-examples = { workspace = true, default-features = false }
 zenoh-ext = { workspace = true, default-features = false, features = [
   "unstable",
