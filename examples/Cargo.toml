@@ -78,6 +78,10 @@ name = "z_pub"
 path = "examples/z_pub.rs"
 
 [[example]]
+name = "z_pub_rate"
+path = "examples/z_pub_rate.rs"
+
+[[example]]
 name = "z_pub_shm"
 path = "examples/z_pub_shm.rs"
 required-features = ["shared-memory", "unstable"]
@@ -85,6 +89,10 @@ required-features = ["shared-memory", "unstable"]
 [[example]]
 name = "z_sub"
 path = "examples/z_sub.rs"
+
+[[example]]
+name = "z_sub_rate"
+path = "examples/z_sub_rate.rs"
 
 [[example]]
 name = "z_sub_shm"
