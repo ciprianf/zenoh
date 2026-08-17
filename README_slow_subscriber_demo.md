@@ -3,6 +3,10 @@
 This branch demonstrates how a slow subscriber (WiFi) degrades a fast subscriber (wired) and the
 publisher when both receive the same topic through a zenoh router.
 
+Related issue: [eclipse-zenoh/zenoh#2258](https://github.com/eclipse-zenoh/zenoh/issues/2258)
+(the `Drop` policy cannot deliver large messages without raising `max_wait_before_drop_fragments`,
+and raising it causes the coupling shown here).
+
 ## Components
 
 - `examples/examples/z_pub_rate.rs`: publishes a fixed-size payload at a fixed rate with
